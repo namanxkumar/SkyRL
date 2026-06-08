@@ -183,6 +183,37 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
                 gradient_checkpointing_kwargs={"use_reentrant": self.cfg.gradient_checkpointing_use_reentrant}
             )
 
+        # ── ObjectNav GRPO parity: optionally freeze the vision tower ────────
+        # SkyRL's FSDP backend ships no ViT-freeze knob, but EasyR1's ObjectNav
+        # GRPO/DAPO recipe uses freeze_vision_tower=true: the ViT must not drift
+        # under RL, and freezing it drops its grad + optimizer-state memory (the
+        # optimizer over fsdp_module.parameters() still gets all params, but AdamW
+        # skips params whose .grad is None, so frozen params get no Adam state).
+        # Gated on an env var so upstream behavior is unchanged when unset. MUST
+        # run before strategy.prepare() wraps the model in FSDP2 -- afterward
+        # per-param requires_grad edits are still honored by fully_shard (DTensors,
+        # no FlatParameter), but we set it here at the clean pre-wrap point.
+        # See docs/SKYRL_CHANGES.md. (out-of-tree fork change for spatial-reasoning)
+        if os.environ.get("OBJECTNAV_FREEZE_VISION", "").lower() in ("1", "true", "yes"):
+            _vis_keys = ("visual", "vision_tower", "vision_model")
+            _frozen_params = 0
+            for n, p in wrapped_model.model.named_parameters():
+                if any(k in n for k in _vis_keys):
+                    p.requires_grad_(False)
+                    _frozen_params += 1
+            # Use print(flush=True), NOT loguru: SkyRL reconfigures loguru in the
+            # worker actor and silently drops third-party logger.info/warning, so a
+            # loguru line here is invisible. print() goes to the actor's stdout,
+            # which Ray forwards to the driver log -> visible confirmation.
+            _msg = (
+                f"OBJECTNAV_FREEZE_VISION set but matched 0 params (patterns {_vis_keys}); "
+                "vision tower NOT frozen"
+                if _frozen_params == 0
+                else f"OBJECTNAV_FREEZE_VISION: froze {_frozen_params} vision-tower param "
+                f"tensors (patterns {_vis_keys}) before FSDP wrap"
+            )
+            print(f"[objectnav] {_msg}", flush=True)
+
         self.model, self.optimizer, self.scheduler = strategy.prepare(
             (wrapped_model, None, None),
         )
